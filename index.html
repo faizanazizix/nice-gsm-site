@@ -1,0 +1,993 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Nice Communication GSM</title>
+    <script src="https://cdn.tailwindcss.com"></script>
+    <link href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.0.0/css/all.min.css" rel="stylesheet">
+    
+    <!-- Firebase SDKs -->
+    <script type="module">
+        import { initializeApp } from 'https://www.gstatic.com/firebasejs/11.6.1/firebase-app.js';
+        import { getAuth, signInAnonymously, signInWithCustomToken, onAuthStateChanged } from 'https://www.gstatic.com/firebasejs/11.6.1/firebase-auth.js';
+        import { getFirestore, collection, addDoc, doc, setDoc, updateDoc, deleteDoc, onSnapshot, query } from 'https://www.gstatic.com/firebasejs/11.6.1/firebase-firestore.js';
+
+        // --- Firebase Setup (Aapka Apna Database) ---
+        const externalConfig = {
+            apiKey: "AIzaSyAgCSq1tUVosaQtK_w5qQi4SfVPM6H5B5s",
+            authDomain: "nicecommunicationgsm.firebaseapp.com",
+            projectId: "nicecommunicationgsm",
+            storageBucket: "nicecommunicationgsm.firebasestorage.app",
+            messagingSenderId: "29752195534",
+            appId: "1:29752195534:web:d08aa2ce625828f517939f",
+            measurementId: "G-MZ9EY89BBJ"
+        }; 
+        
+        const firebaseConfig = typeof __firebase_config !== 'undefined' ? JSON.parse(__firebase_config) : externalConfig;
+        const appId = typeof __app_id !== 'undefined' ? __app_id : 'nice-communication-pro-v6';
+        
+        const app = initializeApp(firebaseConfig);
+        const auth = getAuth(app);
+        const db = getFirestore(app);
+
+        // --- Global Variables ---
+        let services = [];
+        let tools = [];
+        let appSettings = {
+            logoUrl: '',
+            popupActive: false,
+            popupImage: '',
+            popupText: 'Welcome to Nice Communication GSM!',
+            qrCodeImage: '' 
+        };
+        let isAdmin = false;
+        let activeDownloadToolId = null;
+        
+        // AI Chat Variables
+        let aiChatHistory = [];
+        let tempAiImageBase64 = null;
+
+        // --- Image Compression ---
+        window.compressImage = (file, maxWidth = 400) => {
+            return new Promise((resolve, reject) => {
+                const reader = new FileReader();
+                reader.readAsDataURL(file);
+                reader.onload = (event) => {
+                    const img = new Image();
+                    img.src = event.target.result;
+                    img.onload = () => {
+                        const canvas = document.createElement('canvas');
+                        const scaleSize = maxWidth / img.width;
+                        canvas.width = maxWidth;
+                        canvas.height = img.height * scaleSize;
+                        const ctx = canvas.getContext('2d');
+                        ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+                        resolve(canvas.toDataURL('image/jpeg', 0.8)); 
+                    };
+                };
+                reader.onerror = error => reject(error);
+            });
+        };
+
+        // --- Gemini AI Setup ---
+        const apiKey = ""; 
+        
+        async function callGeminiWithRetry(payload, retries = 5) {
+            const delays = [1000, 2000, 4000, 8000, 16000];
+            const url = `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash-preview-09-2025:generateContent?key=${apiKey}`;
+            
+            for (let i = 0; i < retries; i++) {
+                try {
+                    const response = await fetch(url, {
+                        method: 'POST',
+                        headers: { 'Content-Type': 'application/json' },
+                        body: JSON.stringify(payload)
+                    });
+                    if (!response.ok) throw new Error(`HTTP ${response.status}`);
+                    return await response.json();
+                } catch (error) {
+                    if (i === retries - 1) throw error;
+                    await new Promise(res => setTimeout(res, delays[i]));
+                }
+            }
+        }
+
+        // --- App Initialization ---
+        async function init() {
+            const initAuth = async () => {
+                try {
+                    if (typeof __initial_auth_token !== 'undefined' && __initial_auth_token) {
+                        await signInWithCustomToken(auth, __initial_auth_token);
+                    } else {
+                        await signInAnonymously(auth);
+                    }
+                } catch (error) { 
+                    // Silent catch
+                    console.error("Auth error:", error);
+                }
+            };
+            await initAuth();
+
+            onAuthStateChanged(auth, (user) => {
+                if (!user) return; 
+
+                // Load Settings
+                onSnapshot(doc(db, 'artifacts', appId, 'public', 'data', 'config', 'app_settings'), (docSnap) => {
+                    if (docSnap.exists()) {
+                        appSettings = { ...appSettings, ...docSnap.data() };
+                        updateUIWithSettings();
+                    }
+                }, (e) => { /* silent */ });
+
+                // Load Manual Services
+                onSnapshot(query(collection(db, 'artifacts', appId, 'public', 'data', 'services')), (snapshot) => {
+                    services = snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() }));
+                    renderServices();
+                    if(isAdmin) renderAdminTable();
+                }, (e) => { /* silent */ });
+
+                // Load Tools
+                onSnapshot(query(collection(db, 'artifacts', appId, 'public', 'data', 'tools')), (snapshot) => {
+                    tools = snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() }));
+                    renderTools();
+                    if(isAdmin) renderAdminToolsTable();
+                }, (e) => { /* silent */ });
+            });
+
+            window.addEventListener('hashchange', handleRoute);
+            handleRoute();
+            setupDarkGlowingCursor();
+        }
+
+        // --- Dark Glowing Cursor ---
+        function setupDarkGlowingCursor() {
+            const cursor = document.getElementById('glow-cursor');
+            document.addEventListener('mousemove', (e) => {
+                cursor.style.left = e.clientX + 'px';
+                cursor.style.top = e.clientY + 'px';
+
+                const trail = document.createElement('div');
+                trail.className = 'cursor-trail';
+                trail.style.left = e.clientX + 'px';
+                trail.style.top = e.clientY + 'px';
+                document.body.appendChild(trail);
+
+                setTimeout(() => trail.remove(), 400); 
+            });
+        }
+
+        function handleRoute() {
+            const hash = window.location.hash;
+            if (hash === '#admin') {
+                document.getElementById('app-view').classList.add('hidden');
+                document.getElementById('admin-view').classList.remove('hidden');
+                if (!isAdmin) document.getElementById('login-modal').classList.remove('hidden');
+            } else {
+                document.getElementById('app-view').classList.remove('hidden');
+                document.getElementById('admin-view').classList.add('hidden');
+                document.getElementById('login-modal').classList.add('hidden');
+            }
+        }
+
+        function updateUIWithSettings() {
+            const logoImgs = document.querySelectorAll('.dynamic-logo');
+            logoImgs.forEach(img => {
+                if(appSettings.logoUrl) {
+                    img.src = appSettings.logoUrl;
+                    img.classList.remove('hidden');
+                    document.getElementById('fallback-icon').classList.add('hidden');
+                } else {
+                    img.classList.add('hidden');
+                    document.getElementById('fallback-icon').classList.remove('hidden');
+                }
+            });
+
+            const qrImage = document.getElementById('payment-qr');
+            if(qrImage) {
+                if(appSettings.qrCodeImage) {
+                    qrImage.src = appSettings.qrCodeImage;
+                    qrImage.style.display = 'block';
+                } else {
+                    qrImage.src = 'https://via.placeholder.com/150?text=Upload+QR';
+                }
+            }
+
+            if(appSettings.popupActive && !sessionStorage.getItem('popupShown') && !isAdmin && window.location.hash !== '#admin') {
+                document.getElementById('popup-img').src = appSettings.popupImage || 'https://via.placeholder.com/400x200?text=Offer';
+                document.getElementById('popup-img').style.display = appSettings.popupImage ? 'block' : 'none';
+                document.getElementById('popup-text').innerText = appSettings.popupText;
+                document.getElementById('promo-popup').classList.remove('hidden');
+                sessionStorage.setItem('popupShown', 'true');
+            }
+        }
+
+        window.closePopup = () => document.getElementById('promo-popup').classList.add('hidden');
+
+        // --- Render Functions (App View) ---
+        function renderServices() {
+            const container = document.getElementById('services-grid');
+            if(!container) return;
+            if (services.length === 0) {
+                container.innerHTML = `<div class="col-span-full text-center text-gray-500 py-10">No services available. Please add from Admin panel.</div>`;
+                return;
+            }
+
+            container.innerHTML = services.map(s => {
+                const isOffline = s.status === 'offline';
+                const statusBadge = isOffline 
+                    ? `<div class="absolute top-0 right-0 bg-red-500 text-white text-xs font-bold px-3 py-1 rounded-bl-lg">OFFLINE</div>`
+                    : `<div class="absolute top-0 right-0 bg-green-500 text-white text-xs font-bold px-3 py-1 rounded-bl-lg">ONLINE</div>`;
+                
+                const offlineClass = isOffline ? 'grayscale opacity-80 pointer-events-none' : '';
+                const btnClass = isOffline ? 'bg-gray-300 text-gray-500' : 'bg-gray-900 text-white hover:bg-blue-700';
+                const isAskPrice = s.price.toUpperCase() === 'ASK PRICE';
+                const displayPrice = isAskPrice ? 'ASK PRICE' : '₹' + s.price;
+                const waText = `Hi, I need this service: *${s.title}* | Price: ${displayPrice}`;
+                const btnLink = isOffline ? '#' : `https://wa.me/917644044445?text=${encodeURIComponent(waText)}`;
+
+                const featuresList = s.features ? s.features.map(f => `<li class="flex items-center"><i class="fas fa-check text-green-500 mr-2"></i> ${f}</li>`).join('') : '';
+
+                const imageHtml = s.image 
+                    ? `<img src="${s.image}" class="w-16 h-16 object-contain mb-4 mx-auto" alt="${s.title}">`
+                    : `<div class="w-16 h-16 bg-blue-100 text-blue-500 rounded-full flex items-center justify-center mx-auto mb-4 text-2xl"><i class="fas fa-mobile-alt"></i></div>`;
+
+                return `
+                <div class="bg-white rounded-2xl p-6 border border-gray-100 shadow-sm relative overflow-hidden transition-transform hover:-translate-y-1 hover:shadow-lg ${offlineClass}">
+                    ${statusBadge}
+                    ${imageHtml}
+                    <h3 class="text-xl font-bold text-gray-900 text-center mb-1">${s.title}</h3>
+                    <p class="text-gray-500 text-center text-sm mb-4">${s.subtitle || ''}</p>
+                    <div class="text-center mb-4">
+                        <span class="text-3xl font-bold text-gray-900">${displayPrice}</span>
+                    </div>
+                    <ul class="text-sm text-gray-600 mb-6 space-y-2">${featuresList}</ul>
+                    <a href="${btnLink}" target="_blank" class="block w-full text-center py-3 rounded-lg transition font-bold ${btnClass}">
+                        ${isAskPrice ? '<i class="fab fa-whatsapp"></i> Ask Price' : 'Unlock Now'}
+                    </a>
+                </div>`;
+            }).join('');
+        }
+
+        function renderTools() {
+            const container = document.getElementById('tools-grid');
+            if(!container) return;
+            if (tools.length === 0) {
+                container.innerHTML = `<div class="col-span-full text-center text-gray-500 py-10">No tools available yet.</div>`;
+                return;
+            }
+
+            container.innerHTML = tools.map(t => `
+                <div class="bg-gray-50 rounded-2xl p-6 border border-gray-200 shadow-sm flex flex-col md:flex-row justify-between items-center transition hover:shadow-md">
+                    <div class="flex items-center gap-4 mb-4 md:mb-0">
+                        <div class="w-12 h-12 bg-blue-600 text-white rounded-lg flex items-center justify-center text-2xl shadow">
+                            <i class="fas fa-tools"></i>
+                        </div>
+                        <div>
+                            <h3 class="text-lg font-bold text-gray-900">${t.title}</h3>
+                            <p class="text-sm text-gray-500">Protected Utility Tool</p>
+                        </div>
+                    </div>
+                    <button onclick="openDownloadModal('${t.id}')" class="bg-blue-600 text-white px-6 py-2 rounded-lg font-bold hover:bg-blue-700 shadow flex items-center gap-2 w-full md:w-auto justify-center">
+                        <i class="fas fa-download"></i> Download
+                    </button>
+                </div>
+            `).join('');
+        }
+
+        // --- AI Features (Pricing Bot) ---
+
+        window.handleAiImageSelect = async (e) => {
+            if(e.target.files[0]) {
+                tempAiImageBase64 = await compressImage(e.target.files[0], 800); 
+                const preview = document.getElementById('ai-img-preview');
+                preview.src = tempAiImageBase64;
+                preview.classList.remove('hidden');
+            }
+        };
+
+        window.askAIAssistant = async () => {
+            const queryInput = document.getElementById('ai-user-query');
+            const chatBox = document.getElementById('ai-chat-box');
+            const btn = document.getElementById('btn-ask-ai');
+            const preview = document.getElementById('ai-img-preview');
+
+            const userText = queryInput.value.trim();
+            if (!userText && !tempAiImageBase64) return;
+
+            btn.innerHTML = '<i class="fas fa-spinner fa-spin"></i>';
+            btn.disabled = true;
+            chatBox.classList.remove('hidden');
+            
+            // Add User Message to Chat UI
+            let userHtml = `<div class="bg-white/20 p-3 rounded-xl rounded-tr-none self-end max-w-[85%] border border-white/30 backdrop-blur-sm text-sm">`;
+            if(tempAiImageBase64) userHtml += `<img src="${tempAiImageBase64}" class="w-32 rounded mb-2">`;
+            if(userText) userHtml += `<p>${userText}</p>`;
+            userHtml += `</div>`;
+            chatBox.innerHTML += userHtml;
+            
+            // Scroll to bottom
+            chatBox.scrollTop = chatBox.scrollHeight;
+
+            // Prepare dynamic prompt with live database services
+            const dynamicServices = JSON.stringify(services.map(s => ({ title: s.title, price: s.price })));
+            
+            const systemPrompt = `You are a helpful mobile unlocking assistant for 'Nice Communication GSM'. Speak in Hindi (Latin script/Hinglish). Use a friendly tone like 'Bhai'.
+            
+            Here are the prices for our manually added services from database: ${dynamicServices}. If the user asks about these specific models, quote these exact prices.
+            
+            STRICT PRICING RULES for general queries:
+            1. Xiaomi / Mi / Poco FRP: General price is Rs 200 (Mi Assistant mode). EXCEPTIONS: Poco C71, Redmi A5, Redmi A3x FRP price is Rs 300 (Fastboot mode).
+            2. Samsung FRP: 
+               - If they just say Samsung FRP, tell them: "Bhai, Recovery mode ya Info ka photo yahan bhejo, ya Android version batao tabhi exact price bata paunga."
+               - If they provide a photo or text showing the version:
+                 - Android 16 -> Rs 150.
+                 - Android 15 or lower -> Ask them: "Bhai, kya aapke paas Testpoint working hai? (Yes/No)"
+                 - If they say Testpoint is working -> Rs 350.
+                 - If they say Testpoint is NOT working -> "Bhai, IMEI method se (Android 14 tak) Rs 1650 lagega, aur USB method se (sabhi Android version ke liye) Rs 1820 lagega."
+            3. Realme FRP (Model or RMX):
+               - You must know if it's MTK or Qualcomm. If it's just an RMX number, figure out its processor or ask the user.
+               - If MTK -> Rs 3000.
+               - If Qualcomm -> Two servers available: Server 1 is Rs 200, Server 2 is Rs 450.
+            4. OnePlus FRP: Qualcomm models -> Rs 200.
+            
+            If the user uploads an image, carefully analyze it to read the phone model, Android version, or recovery info to determine the price based on the rules.
+            If the request is complicated, confusing, or not covered in the rules, ALWAYS say: "Bhai, ye thoda samajh nahi aa raha. Aap please seedha mere WhatsApp pe message kar do, wahan aaram se check kar lenge."
+            Keep responses short and to the point. Do NOT offer DIY methods or free tools.`;
+
+            const userParts = [];
+            if (userText) userParts.push({ text: userText });
+            if (tempAiImageBase64) {
+                const base64Data = tempAiImageBase64.split(',')[1];
+                const mimeType = tempAiImageBase64.substring(tempAiImageBase64.indexOf(':') + 1, tempAiImageBase64.indexOf(';'));
+                userParts.push({ inlineData: { mimeType: mimeType, data: base64Data } });
+            }
+
+            aiChatHistory.push({ role: "user", parts: userParts });
+
+            const payload = {
+                contents: aiChatHistory,
+                systemInstruction: { parts: [{ text: systemPrompt }] }
+            };
+
+            try {
+                const result = await callGeminiWithRetry(payload);
+                const replyText = result.candidates?.[0]?.content?.parts?.[0]?.text || "Sorry bhai, network issue hai. WhatsApp pe aa jao.";
+                
+                aiChatHistory.push({ role: "model", parts: [{ text: replyText }] });
+
+                const waLink = `https://wa.me/917644044445?text=${encodeURIComponent(`Hi, I checked on your website for: ${userText}`)}`;
+                
+                chatBox.innerHTML += `
+                <div class="bg-blue-800/60 p-3 rounded-xl rounded-tl-none self-start max-w-[90%] shadow-lg border border-blue-400/30 text-sm">
+                    <p class="whitespace-pre-wrap">${replyText}</p>
+                    <a href="${waLink}" target="_blank" class="inline-block mt-2 text-green-300 hover:text-green-400 font-bold text-xs"><i class="fab fa-whatsapp"></i> Order on WhatsApp →</a>
+                </div>`;
+
+            } catch (error) {
+                chatBox.innerHTML += `
+                <div class="bg-red-800/60 p-3 rounded-xl rounded-tl-none self-start text-sm">
+                    <p>Error connecting to AI. Please contact us on WhatsApp directly.</p>
+                </div>`;
+            } finally {
+                btn.innerHTML = '<i class="fas fa-paper-plane"></i> Send';
+                btn.disabled = false;
+                queryInput.value = '';
+                tempAiImageBase64 = null;
+                preview.classList.add('hidden');
+                preview.src = '';
+                chatBox.scrollTop = chatBox.scrollHeight;
+            }
+        };
+
+        window.autoFillServiceWithAI = async () => {
+            const titleInput = document.getElementById('field-title');
+            const deviceName = titleInput.value.trim();
+            
+            if (!deviceName) {
+                alert("Pehle 'Title' box mein device ka naam likhein (e.g., 'Samsung S22' ya 'Oppo A3s')");
+                return;
+            }
+
+            const btn = document.getElementById('btn-ai-autofill');
+            const originalHtml = btn.innerHTML;
+            btn.innerHTML = '<i class="fas fa-spinner fa-spin"></i> Generating...';
+            btn.disabled = true;
+
+            const payload = {
+                contents: [{ parts: [{ text: `Generate unlocking service details for: ${deviceName}` }] }],
+                systemInstruction: { parts: [{ text: "You are an expert GSM mobile service copywriter. Output MUST be valid JSON only. Generate an attractive subtitle (e.g. 'Instant FRP & Factory Reset'), an estimated market price in INR (e.g. '350'), and exactly 3 comma-separated features (e.g. 'FRP Removal, Pattern Unlock, 10 Min Delivery')." }] },
+                generationConfig: {
+                    responseMimeType: "application/json",
+                    responseSchema: {
+                        type: "OBJECT",
+                        properties: {
+                            subtitle: { type: "STRING" },
+                            price: { type: "STRING" },
+                            features: { type: "STRING" }
+                        },
+                        required: ["subtitle", "price", "features"]
+                    }
+                }
+            };
+
+            try {
+                const result = await callGeminiWithRetry(payload);
+                const jsonText = result.candidates?.[0]?.content?.parts?.[0]?.text;
+                if (jsonText) {
+                    const aiData = JSON.parse(jsonText);
+                    document.getElementById('field-subtitle').value = aiData.subtitle || '';
+                    document.getElementById('field-price').value = aiData.price || 'ASK PRICE';
+                    document.getElementById('field-features').value = aiData.features || '';
+                }
+            } catch (error) {
+                alert("AI Autofill failed: " + error.message);
+            } finally {
+                btn.innerHTML = originalHtml;
+                btn.disabled = false;
+            }
+        };
+
+        // --- Download ---
+        window.openDownloadModal = (id) => {
+            activeDownloadToolId = id;
+            document.getElementById('download-pass-input').value = '';
+            document.getElementById('download-error').classList.add('hidden');
+            document.getElementById('download-modal').classList.remove('hidden');
+        };
+
+        window.closeDownloadModal = () => {
+            activeDownloadToolId = null;
+            document.getElementById('download-modal').classList.add('hidden');
+        };
+
+        window.verifyDownload = () => {
+            const enteredPass = document.getElementById('download-pass-input').value;
+            const tool = tools.find(t => t.id === activeDownloadToolId);
+            
+            if(tool && enteredPass === tool.password) {
+                window.open(tool.link, '_blank');
+                closeDownloadModal();
+            } else {
+                document.getElementById('download-error').classList.remove('hidden');
+            }
+        };
+
+        // --- Admin Functions ---
+        window.checkLogin = () => {
+            if (document.getElementById('admin-pass').value === 'Faizan@7890') { 
+                isAdmin = true;
+                document.getElementById('login-modal').classList.add('hidden');
+                
+                document.getElementById('set-popup-text').value = appSettings.popupText || '';
+                document.getElementById('set-popup-active').checked = appSettings.popupActive;
+                
+                renderAdminTable();
+                renderAdminToolsTable();
+            } else { alert('Incorrect Password!'); }
+        };
+
+        let tempLogoBase64 = null;
+        let tempPopupBase64 = null;
+        let tempQrBase64 = null;
+        
+        window.handleLogoUpload = async (event) => {
+            if(event.target.files[0]) tempLogoBase64 = await compressImage(event.target.files[0]);
+        };
+        window.handlePopupImageUpload = async (event) => {
+            if(event.target.files[0]) tempPopupBase64 = await compressImage(event.target.files[0]);
+        };
+        window.handleQrUpload = async (event) => {
+            if(event.target.files[0]) tempQrBase64 = await compressImage(event.target.files[0]);
+        };
+
+        window.saveSettings = async () => {
+            try {
+                const newData = {
+                    popupText: document.getElementById('set-popup-text').value,
+                    popupActive: document.getElementById('set-popup-active').checked
+                };
+                if(tempLogoBase64) newData.logoUrl = tempLogoBase64;
+                if(tempPopupBase64) newData.popupImage = tempPopupBase64;
+                if(tempQrBase64) newData.qrCodeImage = tempQrBase64;
+                
+                await setDoc(doc(db, 'artifacts', appId, 'public', 'data', 'config', 'app_settings'), newData, { merge: true });
+                alert('Settings & Images Saved Successfully!');
+            } catch (err) { alert('Error: ' + err.message); }
+        };
+
+        let tempServiceImageBase64 = null;
+        window.handleServiceImageUpload = async (event) => {
+            if(event.target.files[0]) {
+                tempServiceImageBase64 = await compressImage(event.target.files[0]);
+                document.getElementById('service-img-preview').src = tempServiceImageBase64;
+                document.getElementById('service-img-preview').style.display = 'block';
+            }
+        };
+
+        window.openAddModal = () => {
+            document.getElementById('service-form').reset();
+            document.getElementById('service-id').value = '';
+            tempServiceImageBase64 = null;
+            document.getElementById('service-img-preview').style.display = 'none';
+            document.getElementById('service-modal').classList.remove('hidden');
+        };
+        
+        window.closeManualModal = () => document.getElementById('service-modal').classList.add('hidden');
+
+        window.saveManualService = async (e) => {
+            e.preventDefault();
+            const id = document.getElementById('service-id').value;
+            const data = {
+                title: document.getElementById('field-title').value,
+                subtitle: document.getElementById('field-subtitle').value,
+                price: document.getElementById('field-price').value,
+                status: document.getElementById('field-status').value,
+                features: document.getElementById('field-features').value.split(',').map(s => s.trim()).filter(s => s)
+            };
+            
+            if (tempServiceImageBase64) data.image = tempServiceImageBase64;
+            else if (!id) data.image = null; 
+
+            try {
+                if (id) await updateDoc(doc(db, 'artifacts', appId, 'public', 'data', 'services', id), data);
+                else await addDoc(collection(db, 'artifacts', appId, 'public', 'data', 'services'), data);
+                closeManualModal();
+            } catch (err) { alert("Error: " + err.message); }
+        };
+
+        window.editService = (id) => {
+            const s = services.find(x => x.id === id);
+            if (!s) return;
+            document.getElementById('service-id').value = s.id;
+            document.getElementById('field-title').value = s.title;
+            document.getElementById('field-subtitle').value = s.subtitle || '';
+            document.getElementById('field-price').value = s.price;
+            document.getElementById('field-status').value = s.status;
+            document.getElementById('field-features').value = s.features ? s.features.join(', ') : '';
+            
+            tempServiceImageBase64 = null; 
+            const preview = document.getElementById('service-img-preview');
+            if(s.image) {
+                preview.src = s.image;
+                preview.style.display = 'block';
+            } else {
+                preview.style.display = 'none';
+            }
+            
+            document.getElementById('service-modal').classList.remove('hidden');
+        };
+
+        window.deleteService = async (id) => {
+            if(confirm('Delete this service?')) await deleteDoc(doc(db, 'artifacts', appId, 'public', 'data', 'services', id));
+        };
+
+        window.openToolModal = () => {
+            document.getElementById('tool-form').reset();
+            document.getElementById('tool-id').value = '';
+            document.getElementById('tool-modal').classList.remove('hidden');
+        };
+
+        window.closeToolModal = () => document.getElementById('tool-modal').classList.add('hidden');
+
+        window.saveTool = async (e) => {
+            e.preventDefault();
+            const id = document.getElementById('tool-id').value;
+            const data = {
+                title: document.getElementById('tool-title').value,
+                link: document.getElementById('tool-link').value,
+                password: document.getElementById('tool-password').value
+            };
+
+            try {
+                if (id) await updateDoc(doc(db, 'artifacts', appId, 'public', 'data', 'tools', id), data);
+                else await addDoc(collection(db, 'artifacts', appId, 'public', 'data', 'tools'), data);
+                closeToolModal();
+            } catch(err) { alert("Error: " + err.message); }
+        };
+
+        window.editTool = (id) => {
+            const t = tools.find(x => x.id === id);
+            if (!t) return;
+            document.getElementById('tool-id').value = t.id;
+            document.getElementById('tool-title').value = t.title;
+            document.getElementById('tool-link').value = t.link;
+            document.getElementById('tool-password').value = t.password;
+            document.getElementById('tool-modal').classList.remove('hidden');
+        };
+
+        window.deleteTool = async (id) => {
+            if(confirm('Delete this tool?')) await deleteDoc(doc(db, 'artifacts', appId, 'public', 'data', 'tools', id));
+        };
+
+        function renderAdminTable() {
+            document.getElementById('admin-tbody').innerHTML = services.map(s => `
+                <tr class="border-b">
+                    <td class="p-2 flex items-center gap-3 font-semibold">
+                        ${s.image ? `<img src="${s.image}" class="w-10 h-10 object-cover rounded border">` : `<div class="w-10 h-10 bg-gray-200 rounded border flex items-center justify-center text-gray-500"><i class="fas fa-image"></i></div>`}
+                        ${s.title}
+                    </td>
+                    <td class="p-2 font-bold">${s.price}</td>
+                    <td class="p-2 text-right">
+                        <button onclick="window.editService('${s.id}')" class="text-blue-600 hover:bg-blue-100 p-2 rounded mr-1"><i class="fas fa-edit"></i></button>
+                        <button onclick="window.deleteService('${s.id}')" class="text-red-600 hover:bg-red-100 p-2 rounded"><i class="fas fa-trash"></i></button>
+                    </td>
+                </tr>
+            `).join('');
+        }
+
+        function renderAdminToolsTable() {
+            document.getElementById('admin-tools-tbody').innerHTML = tools.map(t => `
+                <tr class="border-b">
+                    <td class="p-3 font-semibold">${t.title}</td>
+                    <td class="p-3 text-xs text-gray-500 truncate max-w-[150px]">${t.link}</td>
+                    <td class="p-3 text-sm text-red-500 font-mono">Hidden (Edit to view)</td>
+                    <td class="p-3 text-right">
+                        <button onclick="window.editTool('${t.id}')" class="text-blue-600 hover:bg-blue-100 p-2 rounded mr-1"><i class="fas fa-edit"></i></button>
+                        <button onclick="window.deleteTool('${t.id}')" class="text-red-600 hover:bg-red-100 p-2 rounded"><i class="fas fa-trash"></i></button>
+                    </td>
+                </tr>
+            `).join('');
+        }
+
+        init();
+    </script>
+    <style>
+        @import url('https://fonts.googleapis.com/css2?family=Poppins:wght@300;400;600;700&display=swap');
+        
+        * { cursor: none !important; } 
+        body { font-family: 'Poppins', sans-serif; scroll-behavior: smooth; background-color: #f8fafc; overflow-x: hidden; }
+        
+        #glow-cursor {
+            position: fixed; pointer-events: none; z-index: 99999;
+            width: 20px; height: 20px; border-radius: 50%;
+            background: rgba(30, 64, 175, 1);
+            box-shadow: 0 0 20px 8px rgba(59, 130, 246, 0.6);
+            transform: translate(-50%, -50%);
+            transition: width 0.15s, height 0.15s, background-color 0.2s;
+        }
+        
+        .cursor-trail {
+            position: fixed; pointer-events: none; z-index: 99998;
+            width: 12px; height: 12px; border-radius: 50%;
+            background: rgba(59, 130, 246, 0.7);
+            box-shadow: 0 0 10px 4px rgba(59, 130, 246, 0.4);
+            animation: fadeOutTrail 0.4s ease-out forwards;
+        }
+
+        @keyframes fadeOutTrail {
+            0% { opacity: 1; transform: translate(-50%, -50%) scale(1); }
+            100% { opacity: 0; transform: translate(-50%, -50%) scale(0.2); }
+        }
+
+        a:hover ~ #glow-cursor, button:hover ~ #glow-cursor, input:hover ~ #glow-cursor, select:hover ~ #glow-cursor {
+            width: 40px; height: 40px; 
+            background: rgba(147, 51, 234, 0.9);
+            box-shadow: 0 0 30px 10px rgba(147, 51, 234, 0.6);
+        }
+
+        .gradient-text { background: linear-gradient(to right, #2563eb, #9333ea); -webkit-background-clip: text; -webkit-text-fill-color: transparent; }
+    </style>
+</head>
+<body class="text-gray-800">
+
+    <div id="glow-cursor"></div>
+
+    <!-- PROMO POPUP -->
+    <div id="promo-popup" class="fixed inset-0 bg-black bg-opacity-80 z-[100] flex items-center justify-center hidden">
+        <div class="bg-white rounded-2xl shadow-2xl w-[90%] max-w-md overflow-hidden relative">
+            <button onclick="closePopup()" class="absolute top-3 right-3 bg-gray-900 text-white rounded-full w-8 h-8 flex items-center justify-center hover:bg-red-600 z-10"><i class="fas fa-times"></i></button>
+            <img id="popup-img" src="" alt="Offer" class="w-full h-48 object-cover" style="display:none;">
+            <div class="p-6 text-center">
+                <h3 class="text-xl font-bold mb-4 text-blue-600">Announcement</h3>
+                <p id="popup-text" class="text-gray-600 mb-6"></p>
+                <button onclick="closePopup()" class="bg-blue-600 text-white px-8 py-2 rounded-full font-bold w-full shadow-lg hover:bg-blue-700">Got it</button>
+            </div>
+        </div>
+    </div>
+
+    <!-- APP VIEW -->
+    <div id="app-view">
+        <nav class="bg-white shadow-sm fixed w-full z-50">
+            <div class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8">
+                <div class="flex justify-between h-16 items-center">
+                    <div class="flex-shrink-0 flex items-center gap-3">
+                        <img src="" class="dynamic-logo h-10 w-auto object-contain hidden" alt="Logo">
+                        <i id="fallback-icon" class="fas fa-mobile-alt text-blue-600 text-2xl"></i>
+                        <span class="font-bold text-xl tracking-tight text-gray-900">Nice Communication</span>
+                    </div>
+                    <div class="hidden md:flex space-x-8">
+                        <a href="#home" class="text-gray-600 hover:text-blue-600 font-semibold">Home</a>
+                        <a href="#services" class="text-gray-600 hover:text-blue-600 font-semibold">Services</a>
+                        <a href="#tools-section" class="text-gray-600 hover:text-blue-600 font-semibold">Tools</a>
+                        <a href="#contact" class="text-gray-600 hover:text-blue-600 font-semibold">Contact</a>
+                    </div>
+                </div>
+            </div>
+        </nav>
+
+        <section id="home" class="pt-28 pb-12 md:pt-32 md:pb-20 bg-gradient-to-br from-blue-50 to-indigo-50">
+            <div class="max-w-7xl mx-auto px-4 text-center">
+                <h1 class="text-4xl md:text-5xl font-extrabold text-gray-900 mb-6">
+                    Premium Mobile <span class="gradient-text">Unlocking Services</span>
+                </h1>
+                
+                <div class="mb-8 flex justify-center">
+                    <a href="https://wa.me/917644044445" target="_blank" class="inline-flex items-center gap-3 bg-white text-green-600 px-6 py-3 rounded-full font-bold text-2xl md:text-3xl shadow-lg border border-green-100 hover:scale-105 transition-transform">
+                        <i class="fab fa-whatsapp text-4xl"></i> +91 7644044445
+                    </a>
+                </div>
+
+                <p class="text-lg text-gray-600 max-w-2xl mx-auto">Fast, reliable, and affordable unlocking solutions for all devices.</p>
+                
+                <!-- Gemini AI Assistant Box -->
+                <div class="bg-gradient-to-r from-blue-600 to-purple-600 rounded-3xl p-6 md:p-8 text-white shadow-xl mt-12 mb-8 max-w-3xl mx-auto text-left relative overflow-hidden flex flex-col h-auto">
+                    <div class="absolute top-0 right-0 p-4 opacity-20 text-6xl"><i class="fas fa-robot"></i></div>
+                    <h3 class="text-2xl font-bold mb-2 relative z-10"><i class="fas fa-magic"></i> Check Price with AI ✨</h3>
+                    <p class="mb-4 text-blue-100 text-sm relative z-10">Samajh nahi aa raha price kya hai? Apne phone ka model ya photo yahan bhejein!</p>
+                    
+                    <!-- Chat History Box -->
+                    <div id="ai-chat-box" class="mb-4 max-h-64 overflow-y-auto space-y-3 hidden flex-col w-full bg-black/10 p-4 rounded-xl relative z-10">
+                        <!-- Messages appended here -->
+                    </div>
+
+                    <!-- Input Area -->
+                    <div class="flex flex-col md:flex-row gap-3 relative z-10 mt-auto">
+                        <div class="flex-1 relative">
+                            <!-- Image Preview -->
+                            <img id="ai-img-preview" class="h-12 w-auto rounded border border-white/40 absolute bottom-[110%] left-0 hidden shadow-md bg-black/50">
+                            
+                            <input type="file" id="ai-image-input" accept="image/*" class="hidden" onchange="handleAiImageSelect(event)">
+                            <div class="flex w-full bg-white rounded-xl shadow-inner overflow-hidden">
+                                <button type="button" onclick="document.getElementById('ai-image-input').click()" class="px-4 text-blue-500 hover:bg-blue-50 transition border-r" title="Upload Photo">
+                                    <i class="fas fa-camera"></i>
+                                </button>
+                                <input type="text" id="ai-user-query" placeholder="e.g. Samsung FRP (ya photo bhejein)" class="w-full p-3 text-gray-800 focus:outline-none" onkeyup="if(event.key === 'Enter') askAIAssistant()">
+                            </div>
+                        </div>
+                        <button id="btn-ask-ai" onclick="askAIAssistant()" class="bg-gray-900 text-white px-6 py-3 rounded-xl font-bold hover:bg-black transition shadow whitespace-nowrap">
+                            <i class="fas fa-paper-plane"></i> Send
+                        </button>
+                    </div>
+                </div>
+
+                <a href="#services" class="bg-blue-600 text-white px-8 py-3 rounded-full font-bold hover:bg-blue-700 shadow-xl transition inline-block">View All Services</a>
+            </div>
+        </section>
+
+        <!-- Main Services -->
+        <section id="services" class="py-16 bg-white">
+            <div class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8">
+                <div class="text-center mb-12">
+                    <h2 class="text-3xl font-bold text-gray-900 mb-4">Device Unlocking</h2>
+                    <p class="text-gray-600">Select your service below</p>
+                </div>
+                
+                <div id="services-grid" class="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-8"></div>
+            </div>
+        </section>
+
+        <!-- Tools & Utility Section -->
+        <section id="tools-section" class="py-16 bg-gray-50 border-y border-gray-200">
+            <div class="max-w-5xl mx-auto px-4 sm:px-6 lg:px-8">
+                <div class="text-center mb-10">
+                    <h2 class="text-3xl font-bold text-gray-900 mb-2">Tools & Utility</h2>
+                    <p class="text-gray-600">Download premium unlocking tools & files</p>
+                </div>
+                
+                <div id="tools-grid" class="grid grid-cols-1 gap-4">
+                    <!-- Populated by JS -->
+                </div>
+            </div>
+        </section>
+
+        <!-- Contact & QR -->
+        <section id="contact" class="py-16 bg-blue-900 text-white">
+            <div class="max-w-7xl mx-auto px-4 text-center">
+                <h2 class="text-3xl font-bold mb-8">Get In Touch</h2>
+                <div class="bg-blue-800 p-8 rounded-2xl max-w-md mx-auto shadow-xl">
+                    <h3 class="text-xl font-bold mb-4"><i class="fas fa-qrcode text-blue-300"></i> Scan to Pay</h3>
+                    <div class="bg-white p-3 rounded-xl mb-4 mx-auto w-48 h-48 flex justify-center items-center shadow-inner overflow-hidden">
+                        <img id="payment-qr" src="" alt="Payment QR" class="w-full h-full object-cover" style="display:none;">
+                    </div>
+                    <p class="font-mono text-blue-200 text-lg mb-4 bg-blue-900 py-2 rounded">nicecommunication.gsm@ybl</p>
+                </div>
+            </div>
+        </section>
+        
+        <footer class="bg-gray-900 text-gray-400 py-8 text-center text-sm relative">
+            <p class="mb-2">&copy; 2026 Nice Communication GSM. All rights reserved.</p>
+            
+            <a href="#admin" class="absolute right-6 top-1/2 -translate-y-1/2 text-gray-700 hover:text-white transition text-xl" title="Admin Access">
+                <i class="fas fa-lock"></i>
+            </a>
+        </footer>
+    </div>
+
+    <!-- DOWNLOAD PASSWORD MODAL -->
+    <div id="download-modal" class="fixed inset-0 bg-black bg-opacity-80 z-[100] flex items-center justify-center hidden backdrop-blur-sm">
+        <div class="bg-white p-8 rounded-2xl shadow-2xl w-[90%] max-w-sm text-center">
+            <div class="w-16 h-16 bg-red-100 text-red-600 rounded-full flex items-center justify-center mx-auto mb-4 text-2xl">
+                <i class="fas fa-key"></i>
+            </div>
+            <h3 class="text-xl font-bold mb-2 text-gray-800">Protected File</h3>
+            <p class="text-sm text-gray-500 mb-6">This tool requires a password to download.</p>
+            
+            <input type="password" id="download-pass-input" placeholder="Enter Password" class="w-full border-2 border-gray-200 p-3 rounded-xl mb-2 focus:border-blue-500 focus:outline-none text-center tracking-widest text-lg" onkeyup="if(event.key === 'Enter') verifyDownload()">
+            
+            <p id="download-error" class="text-xs text-red-500 mb-4 hidden font-bold">Incorrect Password!</p>
+            
+            <button onclick="verifyDownload()" class="w-full bg-blue-600 text-white py-3 rounded-xl font-bold shadow-lg hover:bg-blue-700 transition">Unlock & Download</button>
+            <button onclick="closeDownloadModal()" class="block w-full mt-4 text-gray-500 text-sm hover:text-gray-800 font-semibold">Cancel</button>
+        </div>
+    </div>
+
+    <!-- ADMIN LOGIN MODAL -->
+    <div id="login-modal" class="fixed inset-0 bg-black bg-opacity-90 z-[110] flex items-center justify-center hidden backdrop-blur-md">
+        <div class="bg-white p-8 rounded-2xl shadow-2xl w-full max-w-sm text-center">
+            <div class="w-16 h-16 bg-blue-100 text-blue-600 rounded-full flex items-center justify-center mx-auto mb-4 text-2xl">
+                <i class="fas fa-user-shield"></i>
+            </div>
+            <h2 class="text-2xl font-bold mb-6 text-gray-800">Admin Access</h2>
+            
+            <input type="password" id="admin-pass" placeholder="Enter Password" class="w-full border-2 border-gray-200 p-3 rounded-xl mb-4 focus:border-blue-500 focus:outline-none transition tracking-widest text-center" onkeyup="if(event.key === 'Enter') checkLogin()">
+            
+            <button onclick="checkLogin()" class="w-full bg-gray-900 text-white py-3 rounded-xl font-bold hover:bg-black shadow-lg transition">Login</button>
+            <a href="#" class="block mt-6 text-gray-500 text-sm hover:text-blue-600 font-semibold" onclick="window.location.hash=''">← Return to Website</a>
+        </div>
+    </div>
+
+    <!-- ADMIN DASHBOARD -->
+    <div id="admin-view" class="hidden min-h-screen bg-gray-100 p-4 md:p-8 pb-20">
+        <div class="max-w-6xl mx-auto">
+            <div class="flex flex-col md:flex-row justify-between items-center mb-8 gap-4">
+                <h1 class="text-3xl font-extrabold text-gray-800"><i class="fas fa-cogs text-blue-600"></i> Admin Panel</h1>
+                <button onclick="window.location.hash=''" class="bg-red-600 text-white px-6 py-2 rounded-lg font-bold shadow hover:bg-red-700 transition"><i class="fas fa-sign-out-alt"></i> Exit Admin</button>
+            </div>
+
+            <!-- Settings -->
+            <div class="bg-white p-6 md:p-8 rounded-2xl shadow-sm border border-gray-200 mb-8">
+                <h2 class="text-xl font-bold mb-6 border-b pb-3 text-gray-800"><i class="fas fa-paint-brush text-blue-500 mr-2"></i> Website Settings & Media</h2>
+                <div class="grid grid-cols-1 md:grid-cols-2 gap-8">
+                    <div class="space-y-4">
+                        <div class="bg-gray-50 p-5 rounded-xl border border-gray-200">
+                            <label class="block text-sm font-bold text-gray-800 mb-2">Upload Brand Logo</label>
+                            <input type="file" accept="image/*" onchange="handleLogoUpload(event)" class="w-full border p-2 rounded-lg bg-white text-sm">
+                        </div>
+                        <div class="bg-green-50 p-5 rounded-xl border border-green-200">
+                            <label class="block text-sm font-bold text-gray-800 mb-2">Upload Payment QR Code</label>
+                            <input type="file" accept="image/*" onchange="handleQrUpload(event)" class="w-full border p-2 rounded-lg bg-white text-sm">
+                        </div>
+                    </div>
+                    <div class="bg-blue-50 p-5 rounded-xl border border-blue-100">
+                        <label class="flex items-center font-bold text-gray-800 mb-3 cursor-pointer">
+                            <input type="checkbox" id="set-popup-active" class="mr-3 w-5 h-5 accent-blue-600"> Enable Startup Popup
+                        </label>
+                        <label class="block text-sm font-bold text-gray-700 mb-1">Popup Image</label>
+                        <input type="file" accept="image/*" onchange="handlePopupImageUpload(event)" class="w-full border p-2 rounded-lg mb-3 bg-white text-sm">
+                        <textarea id="set-popup-text" placeholder="Popup Message Text..." class="w-full border p-3 rounded-lg text-sm h-20 focus:outline-none focus:border-blue-500"></textarea>
+                    </div>
+                </div>
+                <button onclick="saveSettings()" class="mt-6 bg-gray-900 text-white px-8 py-3 rounded-xl font-bold shadow-lg hover:bg-black transition">Save All Settings</button>
+            </div>
+
+            <!-- Manage Tools -->
+            <div class="bg-white p-6 md:p-8 rounded-2xl shadow-sm border border-gray-200 mb-8">
+                <div class="flex justify-between items-center border-b pb-4 mb-4">
+                    <h2 class="text-xl font-bold text-gray-800"><i class="fas fa-tools text-blue-500 mr-2"></i> Manage Tools & Utility</h2>
+                    <button onclick="openToolModal()" class="bg-blue-600 text-white px-5 py-2 rounded-lg font-bold shadow hover:bg-blue-700 transition"><i class="fas fa-plus"></i> Add Tool</button>
+                </div>
+                <div class="overflow-x-auto rounded-xl border border-gray-200">
+                    <table class="w-full text-left bg-white">
+                        <thead class="bg-gray-50 text-gray-600 text-xs uppercase font-bold border-b">
+                            <tr><th class="p-4">Tool Name</th><th class="p-4">Link</th><th class="p-4">Password</th><th class="p-4 text-right">Actions</th></tr>
+                        </thead>
+                        <tbody id="admin-tools-tbody"></tbody>
+                    </table>
+                </div>
+            </div>
+
+            <!-- Manual Services -->
+            <div class="bg-white p-6 md:p-8 rounded-2xl shadow-sm border border-gray-200 mb-8">
+                <div class="flex justify-between items-center border-b pb-4 mb-4">
+                    <h2 class="text-xl font-bold text-gray-800"><i class="fas fa-th-large text-blue-500 mr-2"></i> Main Services Grid</h2>
+                    <button onclick="openAddModal()" class="bg-blue-600 text-white px-5 py-2 rounded-lg font-bold shadow hover:bg-blue-700 transition"><i class="fas fa-plus"></i> Add Service</button>
+                </div>
+                <div class="overflow-x-auto rounded-xl border border-gray-200">
+                    <table class="w-full text-left bg-white">
+                        <thead class="bg-gray-50 text-gray-600 text-xs uppercase font-bold border-b">
+                            <tr><th class="p-4">Service Details</th><th class="p-4">Price</th><th class="p-4 text-right">Actions</th></tr>
+                        </thead>
+                        <tbody id="admin-tbody"></tbody>
+                    </table>
+                </div>
+            </div>
+        </div>
+    </div>
+
+    <!-- ADD/EDIT MANUAL SERVICE MODAL -->
+    <div id="service-modal" class="fixed inset-0 bg-black bg-opacity-70 z-[120] flex items-center justify-center hidden backdrop-blur-sm">
+        <div class="bg-white p-8 rounded-2xl w-full max-w-lg h-[85vh] overflow-y-auto shadow-2xl">
+            <div class="flex justify-between items-center mb-6 border-b pb-3">
+                <h2 class="text-2xl font-bold text-gray-800">Service Details</h2>
+                <button onclick="closeManualModal()" class="text-gray-400 hover:text-red-600 text-2xl transition">&times;</button>
+            </div>
+            <form id="service-form" onsubmit="saveManualService(event)" class="space-y-4">
+                <input type="hidden" id="service-id">
+                
+                <div class="bg-blue-50 p-4 rounded-xl border border-blue-100">
+                    <label class="block text-sm font-bold text-gray-800 mb-2">Upload Service Photo</label>
+                    <input type="file" accept="image/*" onchange="handleServiceImageUpload(event)" class="w-full border p-2 rounded-lg bg-white mb-3">
+                    <img id="service-img-preview" src="" class="h-20 w-auto object-contain hidden border rounded bg-white p-1" alt="Preview">
+                </div>
+
+                <div>
+                    <div class="flex justify-between items-end mb-1">
+                        <label class="block text-xs font-bold text-gray-500 uppercase">Title / Phone Model</label>
+                        <!-- AI Autofill Button -->
+                        <button type="button" id="btn-ai-autofill" onclick="autoFillServiceWithAI()" class="text-xs bg-purple-100 text-purple-700 px-3 py-1 rounded shadow-sm hover:bg-purple-200 font-bold transition flex items-center gap-1">
+                            <i class="fas fa-magic"></i> Auto-fill with AI ✨
+                        </button>
+                    </div>
+                    <input type="text" id="field-title" placeholder="e.g. Samsung S22" class="w-full border-2 p-3 rounded-lg focus:border-blue-500 focus:outline-none font-bold" required>
+                </div>
+                
+                <div>
+                    <label class="block text-xs font-bold text-gray-500 uppercase mb-1">Subtitle</label>
+                    <input type="text" id="field-subtitle" placeholder="e.g. FRP Bypass" class="w-full border-2 p-3 rounded-lg focus:border-blue-500 focus:outline-none">
+                </div>
+                
+                <div class="grid grid-cols-2 gap-4">
+                    <div>
+                        <label class="block text-xs font-bold text-gray-500 uppercase mb-1">Price</label>
+                        <input type="text" id="field-price" placeholder="e.g. 250" class="w-full border-2 p-3 rounded-lg focus:border-blue-500 focus:outline-none" required>
+                    </div>
+                    <div>
+                        <label class="block text-xs font-bold text-gray-500 uppercase mb-1">Status</label>
+                        <select id="field-status" class="w-full border-2 p-3 rounded-lg focus:border-blue-500 focus:outline-none font-bold">
+                            <option value="online">Online</option>
+                            <option value="offline">Offline</option>
+                        </select>
+                    </div>
+                </div>
+                
+                <div>
+                    <label class="block text-xs font-bold text-gray-500 uppercase mb-1">Features (Comma Separated)</label>
+                    <textarea id="field-features" placeholder="e.g. FRP Removal, Instant, Remote" class="w-full border-2 p-3 rounded-lg h-24 focus:border-blue-500 focus:outline-none"></textarea>
+                </div>
+
+                <button type="submit" class="w-full bg-blue-600 text-white py-4 rounded-xl font-bold text-lg hover:bg-blue-700 shadow-lg transition mt-2">Save Service</button>
+            </form>
+        </div>
+    </div>
+
+    <!-- ADD/EDIT TOOL MODAL -->
+    <div id="tool-modal" class="fixed inset-0 bg-black bg-opacity-70 z-[120] flex items-center justify-center hidden backdrop-blur-sm">
+        <div class="bg-white p-8 rounded-2xl w-full max-w-md shadow-2xl">
+            <div class="flex justify-between items-center mb-6 border-b pb-3">
+                <h2 class="text-2xl font-bold text-gray-800">Tool Details</h2>
+                <button onclick="closeToolModal()" class="text-gray-400 hover:text-red-600 text-2xl transition">&times;</button>
+            </div>
+            <form id="tool-form" onsubmit="saveTool(event)" class="space-y-4">
+                <input type="hidden" id="tool-id">
+                
+                <div>
+                    <label class="block text-xs font-bold text-gray-500 uppercase mb-1">Tool Name</label>
+                    <input type="text" id="tool-title" placeholder="e.g. Z3X Pro Setup" class="w-full border-2 p-3 rounded-lg focus:border-blue-500 focus:outline-none font-semibold" required>
+                </div>
+                <div>
+                    <label class="block text-xs font-bold text-gray-500 uppercase mb-1">Download Link (URL)</label>
+                    <input type="url" id="tool-link" placeholder="https://drive.google.com/..." class="w-full border-2 p-3 rounded-lg focus:border-blue-500 focus:outline-none" required>
+                </div>
+                <div>
+                    <label class="block text-xs font-bold text-gray-500 uppercase mb-1">Protect with Password</label>
+                    <input type="text" id="tool-password" placeholder="Set a password for download" class="w-full border-2 border-red-200 p-3 rounded-lg focus:border-red-500 focus:outline-none font-mono" required>
+                </div>
+                
+                <button type="submit" class="w-full bg-blue-600 text-white py-4 rounded-xl font-bold text-lg hover:bg-blue-700 shadow-lg transition mt-4">Save Tool</button>
+            </form>
+        </div>
+    </div>
+
+</body>
+</html>
